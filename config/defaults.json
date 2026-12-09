@@ -1,0 +1,29 @@
+{
+  "default_policy": {
+    "policy_version": "hip-sinter-v1",
+    "min_scale_floor": 1e-6,
+    "l2_reg": 0.001,
+    "clip_norm": 5.0,
+    "base_lr": 0.08,
+    "lr_decay": 0.02,
+    "porosity_drift_limit": 0.35,
+    "quarantine_z_limit": 4.5,
+    "downweight_z_limit": 2.2
+  },
+  "window_defaults": {
+    "micro_batch_size": 32,
+    "grace_late_ms": 5000,
+    "pad_to_multiple": true
+  },
+  "feature_names": [
+    "pressure_mpa",
+    "temp_c",
+    "green_density_pct",
+    "n2_dwell_min"
+  ],
+  "missing_sentinels": [
+    -999.0,
+    -9999.0,
+    999999.0
+  ]
+}
