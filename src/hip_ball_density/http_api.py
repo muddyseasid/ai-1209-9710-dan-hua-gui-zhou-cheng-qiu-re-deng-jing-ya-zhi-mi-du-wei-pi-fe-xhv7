@@ -23,6 +23,7 @@ ROUTE_CATALOG: tuple[dict[str, str], ...] = (
     {"method": "POST", "path": "/api/v1/hip/batches", "summary": "Ingest, reduce, gate, and commit HIP batch"},
     {"method": "POST", "path": "/api/v1/hip/policies/rollback", "summary": "Rollback policy or retract late batch"},
     {"method": "GET", "path": "/api/v1/hip/audit", "summary": "Query WAL audit events and checkpoints"},
+    {"method": "GET", "path": "/api/v1/hip/warnings", "summary": "Query basket isolation and patch-merge warning ledger"},
 )
 
 
@@ -60,6 +61,18 @@ class HipHttpRouter:
 
         if upper_method == "GET" and path == "/api/v1/hip/audit":
             return HTTPStatus.OK, self._coordinator.get_audit_snapshot()
+
+        if upper_method == "GET" and path == "/api/v1/hip/warnings":
+            limit = 100
+            raw_limit = parsed.query
+            for token in raw_limit.split("&"):
+                if token.startswith("limit="):
+                    try:
+                        limit = max(1, min(1000, int(token.split("=", 1)[1])))
+                    except ValueError:
+                        limit = 100
+            warnings = self._coordinator.get_warning_ledger(limit=limit)
+            return HTTPStatus.OK, {"basket_warnings": warnings, "count": len(warnings)}
 
         if upper_method == "POST" and path in {"/api/v1/hip/batches", "/api/v1/hip/policies/rollback"}:
             try:

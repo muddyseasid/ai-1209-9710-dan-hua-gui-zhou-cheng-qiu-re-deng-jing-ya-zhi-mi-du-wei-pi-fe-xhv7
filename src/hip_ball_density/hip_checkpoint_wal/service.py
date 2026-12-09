@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import time
 from contextlib import contextmanager
 from typing import Iterator, Optional
 
 from .contracts import (
     AuditTrailEntry,
+    BasketWarningRecord,
     CheckpointRecord,
     CommitOutcome,
     CommitRequest,
@@ -26,6 +28,11 @@ class HipWalLedger:
 
     def __init__(self, db_path: str = ":memory:") -> None:
         self._db_path = db_path
+        # A single sqlite connection is shared across worker threads (check_same_thread=False).
+        # SQLite connections do not support overlapping transactions on one connection, so all
+        # write transactions are serialized by this re-entrant lock to keep concurrent retries
+        # safe while relying on the idempotency key / unique constraints for correctness.
+        self._write_lock = threading.RLock()
         self._conn = sqlite3.connect(db_path, check_same_thread=False, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
         if db_path != ":memory:":
@@ -46,6 +53,12 @@ class HipWalLedger:
                 residual_porosity REAL NOT NULL, quarantined_json TEXT NOT NULL, state TEXT NOT NULL, idempotency_key TEXT UNIQUE NOT NULL
             );
             CREATE TABLE IF NOT EXISTS retracted_batches (batch_digest TEXT PRIMARY KEY, reason TEXT NOT NULL, retracted_at_ms INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS basket_warning_ledger (
+                warning_id INTEGER PRIMARY KEY AUTOINCREMENT, furnace_run_id TEXT NOT NULL, batch_digest TEXT NOT NULL,
+                policy_version TEXT NOT NULL, revision INTEGER NOT NULL, basket_id TEXT NOT NULL, warning_type TEXT NOT NULL,
+                severity TEXT NOT NULL, detail TEXT NOT NULL, created_at_ms INTEGER NOT NULL,
+                UNIQUE(batch_digest, basket_id, warning_type)
+            );
             CREATE TABLE IF NOT EXISTS wal_audit_events (
                 event_id INTEGER PRIMARY KEY AUTOINCREMENT, event_type TEXT NOT NULL, policy_version TEXT NOT NULL,
                 revision INTEGER NOT NULL, batch_digest TEXT NOT NULL, detail TEXT NOT NULL
@@ -59,14 +72,15 @@ class HipWalLedger:
 
     @contextmanager
     def _immediate_tx(self) -> Iterator[None]:
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
-            yield
-            self._conn.execute("COMMIT")
-        except Exception:
-            if self._conn.in_transaction:
-                self._conn.execute("ROLLBACK")
-            raise
+        with self._write_lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+                self._conn.execute("COMMIT")
+            except Exception:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
 
     @staticmethod
     def _row_to_policy(r: sqlite3.Row) -> SinterPolicyVersion:
@@ -138,7 +152,6 @@ class HipWalLedger:
                     raise StaleRevisionError(f"idempotency_key {request.idempotency_key} reused with different digest")
                 self._log_event("COMMIT_DEDUPLICATED", existing["policy_version"], int(existing["revision"]), request.batch_digest, "replay")
                 return CommitOutcome("DEDUPLICATED", int(existing["checkpoint_id"]), existing["policy_version"], int(existing["revision"]), existing["batch_digest"])
-
             active_row = self._conn.execute("SELECT * FROM sinter_policies WHERE status = 'ACTIVE' LIMIT 1").fetchone()
             if active_row is None:
                 raise PolicyMismatchError("no active sinter policy")
@@ -161,8 +174,75 @@ class HipWalLedger:
                 ),
             )
             ckpt_id = int(cur.lastrowid)
-            self._log_event("CHECKPOINT_COMMITTED", active_ver, next_rev, request.batch_digest, f"ckpt={ckpt_id}")
+            warning_cnt = self._persist_basket_warnings(
+                request.basket_warnings, request.batch_digest, active_ver, next_rev
+            )
+            self._log_event(
+                "CHECKPOINT_COMMITTED", active_ver, next_rev, request.batch_digest,
+                f"ckpt={ckpt_id}; warnings={warning_cnt}",
+            )
             return CommitOutcome("COMMITTED", ckpt_id, active_ver, next_rev, request.batch_digest)
+
+    def _persist_basket_warnings(
+        self,
+        warnings: tuple[BasketWarningRecord, ...],
+        batch_digest: str,
+        policy_version: str,
+        revision: int,
+    ) -> int:
+        """Insert isolation/patch alerts inside the commit transaction; retries never duplicate."""
+        written = 0
+        for warning in warnings:
+            cur = self._conn.execute(
+                "INSERT OR IGNORE INTO basket_warning_ledger (furnace_run_id, batch_digest, policy_version, "
+                "revision, basket_id, warning_type, severity, detail, created_at_ms) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    warning.furnace_run_id, batch_digest, policy_version, revision,
+                    warning.basket_id, warning.warning_type, warning.severity,
+                    warning.detail, warning.created_at_ms,
+                ),
+            )
+            written += int(cur.rowcount)
+        return written
+
+    def record_basket_warnings(
+        self,
+        warnings: tuple[BasketWarningRecord, ...],
+        batch_digest: str,
+        policy_version: str,
+        revision: int,
+    ) -> int:
+        """Persist isolation alerts for batches rejected before checkpoint commit.
+
+        Idempotent via the (batch_digest, basket_id, warning_type) unique key, so retries
+        of a rejected batch never double-book warnings.
+        """
+        if not warnings:
+            return 0
+        with self._immediate_tx():
+            written = self._persist_basket_warnings(warnings, batch_digest, policy_version, revision)
+            self._log_event(
+                "BASKET_WARNING_RECORDED", policy_version, revision, batch_digest,
+                f"warnings={written}",
+            )
+            return written
+
+    def list_basket_warnings(self, limit: int = 100) -> list[BasketWarningRecord]:
+        """Return persisted isolation/patch alerts from the warning ledger, newest first."""
+        rows = self._conn.execute(
+            "SELECT * FROM basket_warning_ledger ORDER BY warning_id DESC LIMIT ?", (limit,)
+        ).fetchall()
+        return [
+            BasketWarningRecord(
+                warning_id=int(r["warning_id"]), furnace_run_id=r["furnace_run_id"],
+                batch_digest=r["batch_digest"], policy_version=r["policy_version"],
+                revision=int(r["revision"]), basket_id=r["basket_id"],
+                warning_type=r["warning_type"], severity=r["severity"],
+                detail=r["detail"], created_at_ms=int(r["created_at_ms"]),
+            )
+            for r in rows
+        ]
 
     def rollback_policy(self, target_policy_version: str, expected_revision: int, reason: str = "operator rollback") -> RollbackOutcome:
         """Roll back to a prior policy version and freeze all superseded checkpoints."""

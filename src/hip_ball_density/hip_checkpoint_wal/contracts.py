@@ -52,6 +52,22 @@ class CheckpointRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class BasketWarningRecord:
+    """Isolation/patch alert row persisted in the warning ledger (预警台账)."""
+
+    warning_id: int
+    furnace_run_id: str
+    batch_digest: str
+    policy_version: str
+    revision: int
+    basket_id: str
+    warning_type: str
+    severity: str
+    detail: str
+    created_at_ms: int
+
+
+@dataclass(frozen=True, slots=True)
 class CommitRequest:
     """Idempotent optimistic-locked checkpoint commit payload."""
 
@@ -64,6 +80,7 @@ class CommitRequest:
     sample_count: int
     residual_porosity: float
     quarantined_baskets: tuple[str, ...] = ()
+    basket_warnings: tuple["BasketWarningRecord", ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 
 from hip_ball_density.hip_checkpoint_wal import (
+    BasketWarningRecord,
     CommitRequest,
     HipWalLedger,
     PolicyMismatchError,
@@ -130,6 +131,59 @@ class TestHipCheckpointWal(unittest.TestCase):
                 ledger.commit_checkpoint(
                     CommitRequest("k-old", "d-old", "v1", p2.revision, (0.1, 0.1, 0.1, 0.1), 99.4, 10, 0.05)
                 )
+        finally:
+            ledger.close()
+
+    @staticmethod
+    def _warning(basket: str, wtype: str, digest: str = "d-warn") -> BasketWarningRecord:
+        return BasketWarningRecord(
+            warning_id=0, furnace_run_id="HIP-RUN", batch_digest=digest, policy_version="v1",
+            revision=1, basket_id=basket, warning_type=wtype, severity="HIGH",
+            detail="test warning", created_at_ms=1_700_000_000_000,
+        )
+
+    def test_warnings_commit_transactionally_and_deduplicate_on_retry(self) -> None:
+        ledger = HipWalLedger(":memory:")
+        try:
+            p = ledger.publish_policy(_policy("v1"))
+            warnings = (self._warning("BASKET-BAD", "BASKET_QUARANTINED"),)
+            out = ledger.commit_checkpoint(
+                CommitRequest(
+                    "k-warn", "d-warn", "v1", p.revision, (0.1, 0.1, 0.1, 0.1),
+                    99.5, 32, 0.04, ("BASKET-BAD",), warnings,
+                )
+            )
+            self.assertEqual(out.status, "COMMITTED")
+            rows = ledger.list_basket_warnings()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0].basket_id, "BASKET-BAD")
+            self.assertEqual(rows[0].revision, out.revision)
+
+            # Replayed commit deduplicates and must not insert a second warning row.
+            replay = ledger.commit_checkpoint(
+                CommitRequest(
+                    "k-warn", "d-warn", "v1", p.revision, (0.1, 0.1, 0.1, 0.1),
+                    99.5, 32, 0.04, ("BASKET-BAD",), warnings,
+                )
+            )
+            self.assertEqual(replay.status, "DEDUPLICATED")
+            self.assertEqual(len(ledger.list_basket_warnings()), 1)
+        finally:
+            ledger.close()
+
+    def test_rejected_batch_warning_api_is_idempotent(self) -> None:
+        ledger = HipWalLedger(":memory:")
+        try:
+            ledger.publish_policy(_policy("v1"))
+            warnings = (
+                self._warning("BASKET-STUCK", "PROBE_STUCK", "d-reject"),
+                self._warning("BASKET-EDGE", "EDGE_PATCH_UNSUPPORTED", "d-reject"),
+            )
+            first = ledger.record_basket_warnings(warnings, "d-reject", "v1", 1)
+            self.assertEqual(first, 2)
+            second = ledger.record_basket_warnings(warnings, "d-reject", "v1", 1)
+            self.assertEqual(second, 0)
+            self.assertEqual(len(ledger.list_basket_warnings()), 2)
         finally:
             ledger.close()
 

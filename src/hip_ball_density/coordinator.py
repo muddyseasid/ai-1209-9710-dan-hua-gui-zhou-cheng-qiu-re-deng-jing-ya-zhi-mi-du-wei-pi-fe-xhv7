@@ -5,12 +5,20 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Optional
 
 from hip_ball_density.ball_parity_bench import BallParityVerifier
+from hip_ball_density.basket_patch_merge import (
+    BasketMergePlan,
+    BasketPatchPlanner,
+    PatchMergeConfig,
+)
 from hip_ball_density.densify_step_ctrl import DensifyModelState, DensifyStepController
 from hip_ball_density.hip_checkpoint_wal import (
+    BasketWarningRecord,
     CommitRequest,
     HipWalLedger,
     PolicyMismatchError,
@@ -34,6 +42,7 @@ def load_defaults_config(config_path: Optional[Path] = None) -> dict[str, Any]:
                 "porosity_drift_limit": 0.35, "quarantine_z_limit": 4.5, "downweight_z_limit": 2.2,
             },
             "window_defaults": {"micro_batch_size": 32, "grace_late_ms": 5000, "pad_to_multiple": True},
+            "patch_merge": {"min_edge_sample_count": 6, "max_borrow_ratio": 0.5, "stuck_probe_min_samples": 2},
             "missing_sentinels": [-999.0, -9999.0, 999999.0],
         }
     return json.loads(config_path.read_text(encoding="utf-8"))
@@ -56,6 +65,13 @@ class HipDensityCoordinator:
         self._step_ctrl = DensifyStepController()
         self._arbiter = PorosityDriftArbiter()
         self._verifier = BallParityVerifier()
+        self._patch_planner = BasketPatchPlanner()
+        patch_cfg = cfg.get("patch_merge", {})
+        self._patch_config_defaults = PatchMergeConfig(
+            min_edge_sample_count=int(patch_cfg.get("min_edge_sample_count", 6)),
+            max_borrow_ratio=float(patch_cfg.get("max_borrow_ratio", 0.5)),
+            stuck_probe_min_samples=int(patch_cfg.get("stuck_probe_min_samples", 2)),
+        )
         self._ledger = HipWalLedger(resolved_db)
 
         pol_cfg = cfg["default_policy"]
@@ -120,6 +136,95 @@ class HipDensityCoordinator:
             )
         return hasher.hexdigest()[:20]
 
+    def _build_patch_config(self, furnace_run_id: str) -> PatchMergeConfig:
+        """Return the system-adjudicated patch-merge rules bound to one furnace run."""
+        return replace(self._patch_config_defaults, furnace_run_id=furnace_run_id)
+
+    @staticmethod
+    def _build_basket_warnings(
+        merge_plan: "BasketMergePlan",
+        batch_digest: str,
+        revision: int,
+        created_at_ms: int,
+    ) -> tuple[BasketWarningRecord, ...]:
+        """Translate isolation and patch decisions into warning-ledger rows."""
+        warnings: list[BasketWarningRecord] = []
+        for basket_id in merge_plan.quarantined_baskets:
+            warnings.append(
+                BasketWarningRecord(
+                    warning_id=0, furnace_run_id=merge_plan.furnace_run_id, batch_digest=batch_digest,
+                    policy_version=merge_plan.policy_version, revision=revision, basket_id=basket_id,
+                    warning_type="BASKET_QUARANTINED", severity="HIGH",
+                    detail="abnormal residual-porosity outlier basket isolated; excluded from patch donors",
+                    created_at_ms=created_at_ms,
+                )
+            )
+        for basket_id in merge_plan.stuck_probe_baskets:
+            warnings.append(
+                BasketWarningRecord(
+                    warning_id=0, furnace_run_id=merge_plan.furnace_run_id, batch_digest=batch_digest,
+                    policy_version=merge_plan.policy_version, revision=revision, basket_id=basket_id,
+                    warning_type="PROBE_STUCK", severity="HIGH",
+                    detail="frozen probe channel detected; basket isolated and barred from borrowing/lending",
+                    created_at_ms=created_at_ms,
+                )
+            )
+        for decision in merge_plan.decisions:
+            if decision.decision == "PATCHED":
+                warnings.append(
+                    BasketWarningRecord(
+                        warning_id=0, furnace_run_id=merge_plan.furnace_run_id, batch_digest=batch_digest,
+                        policy_version=merge_plan.policy_version, revision=revision,
+                        basket_id=decision.edge_basket_id,
+                        warning_type="EDGE_PATCH_BORROW", severity="MEDIUM",
+                        detail=(
+                            f"sparse edge basket borrowed {decision.borrowed_count} samples from "
+                            f"{list(decision.donor_basket_ids)}; borrowed samples excluded from gradient reduction"
+                        ),
+                        created_at_ms=created_at_ms,
+                    )
+                )
+            elif decision.decision in {"NO_ELIGIBLE_DONOR", "BORROW_CAP_ZERO"}:
+                warnings.append(
+                    BasketWarningRecord(
+                        warning_id=0, furnace_run_id=merge_plan.furnace_run_id, batch_digest=batch_digest,
+                        policy_version=merge_plan.policy_version, revision=revision,
+                        basket_id=decision.edge_basket_id,
+                        warning_type="EDGE_PATCH_UNSUPPORTED", severity="MEDIUM",
+                        detail=decision.reason,
+                        created_at_ms=created_at_ms,
+                    )
+                )
+        return tuple(warnings)
+
+    @staticmethod
+    def _summarize_merge_plan(merge_plan: "BasketMergePlan") -> dict[str, Any]:
+        return {
+            "furnace_run_id": merge_plan.furnace_run_id,
+            "total_baskets": merge_plan.total_baskets,
+            "edge_baskets": list(merge_plan.edge_baskets),
+            "quarantined_baskets": list(merge_plan.quarantined_baskets),
+            "stuck_probe_baskets": list(merge_plan.stuck_probe_baskets),
+            "eligible_donor_baskets": list(merge_plan.eligible_donor_baskets),
+            "merged_mean_density": round(merge_plan.merged_mean_density, 6),
+            "unpatched_mean_density": round(merge_plan.unpatched_mean_density, 6),
+            "decisions": [
+                {
+                    "edge_basket_id": d.edge_basket_id,
+                    "own_sample_count": d.own_sample_count,
+                    "own_mean_density": round(d.own_mean_density, 6),
+                    "stabilized_mean_density": round(d.stabilized_mean_density, 6),
+                    "donor_basket_ids": list(d.donor_basket_ids),
+                    "borrowed_sample_ids": list(d.borrowed_sample_ids),
+                    "borrowed_count": d.borrowed_count,
+                    "borrow_cap": d.cap,
+                    "decision": d.decision,
+                    "reason": d.reason,
+                }
+                for d in merge_plan.decisions
+            ],
+        }
+
     def process_batch_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Ingest, scale, tree-reduce, step, gate, and commit a HIP sintering batch."""
         raw_records = payload.get("records")
@@ -158,28 +263,61 @@ class HipDensityCoordinator:
             scaled_samples.extend(scaled_slice.samples)
             contribs.extend(self._step_ctrl.compute_sample_contributions(scaled_slice, working_state, active))
 
+        furnace_run_id = next(
+            (r.furnace_run_id for r in accepted_recs if not r.is_padding),
+            records[0].furnace_run_id,
+        )
+        patch_config = self._build_patch_config(furnace_run_id)
+        stuck_baskets = self._patch_planner.detect_stuck_probe_baskets(accepted_recs, patch_config)
+
         reduced = self._reducer.reduce_contributions(contribs, active, feature_dim=len(working_state.weights))
         next_state, step_rep = self._step_ctrl.apply_reduced_step(reduced, working_state, active)
-        verdict = self._arbiter.evaluate_gate(batch_digest, scaled_samples, next_state, step_rep, active, parity_delta=0.0)
+        verdict = self._arbiter.evaluate_gate(
+            batch_digest, scaled_samples, next_state, step_rep, active,
+            parity_delta=0.0, stuck_probe_baskets=stuck_baskets,
+        )
+        merge_plan = self._patch_planner.plan_merge(
+            raw_records=accepted_recs,
+            scaled_samples=scaled_samples,
+            verdict=verdict,
+            config=patch_config,
+        )
+        self._assert_borrowed_samples_not_double_counted(reduced, merge_plan)
+
         verdict_summary = {
             "batch_digest": verdict.batch_digest, "accepted": verdict.accepted,
             "quarantined_baskets": list(verdict.quarantined_baskets),
             "downweighted_baskets": list(verdict.downweighted_baskets),
             "residual_porosity_drift": round(verdict.residual_porosity_drift, 6), "reason": verdict.reason,
         }
+        patch_summary = self._summarize_merge_plan(merge_plan)
         self._last_verdicts.append(verdict_summary)
         feed_summary = {
             "valid_records": feed_diag.valid_records, "padding_records": feed_diag.padding_records,
             "rejected_future": feed_diag.rejected_future_count, "rejected_expired": feed_diag.rejected_expired_count,
         }
         if not verdict.accepted:
-            return {"status": "QUARANTINED_OR_REJECTED", "policy_version": active.policy_version, "revision": active.revision, "feed": feed_summary, "verdict": verdict_summary}
+            rejection_warnings = self._build_basket_warnings(
+                merge_plan, batch_digest, active.revision, int(time.time() * 1000)
+            )
+            warnings_written = self._ledger.record_basket_warnings(
+                rejection_warnings, batch_digest, active.policy_version, active.revision
+            )
+            return {
+                "status": "QUARANTINED_OR_REJECTED", "policy_version": active.policy_version,
+                "revision": active.revision, "feed": feed_summary, "verdict": verdict_summary,
+                "patch_merge": patch_summary, "warnings_written": warnings_written,
+            }
 
+        basket_warnings = self._build_basket_warnings(
+            merge_plan, batch_digest, active.revision, int(time.time() * 1000)
+        )
         commit_out = self._ledger.commit_checkpoint(
             CommitRequest(
                 idempotency_key, batch_digest, active.policy_version, expected_rev,
                 next_state.weights, next_state.bias, feed_diag.valid_records,
                 verdict.residual_porosity_drift, verdict.quarantined_baskets,
+                basket_warnings=basket_warnings,
             )
         )
         if commit_out.status == "COMMITTED":
@@ -192,6 +330,8 @@ class HipDensityCoordinator:
             "policy_version": commit_out.policy_version, "revision": commit_out.revision,
             "batch_digest": commit_out.batch_digest, "canonical_digest": reduced.canonical_digest,
             "dead_channel_mask": list(stats.dead_channel_mask), "feed": feed_summary,
+            "patch_merge": patch_summary,
+            "warnings_written": len(basket_warnings) if commit_out.status == "COMMITTED" else 0,
             "step": {
                 "effective_lr": step_rep.effective_lr, "raw_grad_norm": round(step_rep.raw_grad_norm, 6),
                 "clipped_grad_norm": round(step_rep.clipped_grad_norm, 6), "was_clipped": step_rep.was_clipped,
@@ -199,6 +339,24 @@ class HipDensityCoordinator:
             },
             "verdict": verdict_summary,
         }
+
+    @staticmethod
+    def _assert_borrowed_samples_not_double_counted(
+        reduced: "ShardReduceResult",
+        merge_plan: BasketMergePlan,
+    ) -> None:
+        """Defensive guard: borrowed samples must not appear as extra gradient leaves."""
+        borrowed_ids = merge_plan.borrowed_sample_id_set()
+        if not borrowed_ids:
+            return
+        # Each borrowed id still maps to its single original leaf (the donor sample); the
+        # planner never clones records, so the reduced leaf count must not exceed the
+        # distinct active sample count.  A duplicated leaf would inflate this set.
+        reduced_ids = [leaf.sample_id for leaf in reduced.sorted_leaves if leaf.sample_id in borrowed_ids]
+        if len(reduced_ids) != len(set(reduced_ids)):
+            raise RuntimeError(
+                "patch-merge double-count guard tripped: borrowed sample duplicated in gradient reduction"
+            )
 
     def rollback_or_retract(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Roll back policy version or retract a late batch, freezing stale checkpoints."""
@@ -231,7 +389,7 @@ class HipDensityCoordinator:
         }
 
     def get_audit_snapshot(self, limit: int = 50) -> dict[str, Any]:
-        """Return WAL checkpoints, recent audit events, and gate verdicts."""
+        """Return WAL checkpoints, recent audit events, gate verdicts, and basket warnings."""
         return {
             "checkpoints": [
                 {
@@ -249,8 +407,31 @@ class HipDensityCoordinator:
                 }
                 for e in self._ledger.list_audit_events(limit=limit)
             ],
+            "basket_warnings": [
+                {
+                    "warning_id": w.warning_id, "furnace_run_id": w.furnace_run_id,
+                    "batch_digest": w.batch_digest, "policy_version": w.policy_version,
+                    "revision": w.revision, "basket_id": w.basket_id,
+                    "warning_type": w.warning_type, "severity": w.severity,
+                    "detail": w.detail, "created_at_ms": w.created_at_ms,
+                }
+                for w in self._ledger.list_basket_warnings(limit=limit)
+            ],
             "recent_verdicts": self._last_verdicts[-limit:],
         }
+
+    def get_warning_ledger(self, limit: int = 100) -> list[dict[str, Any]]:
+        """Return persisted basket isolation / stuck-probe / patch-borrow alerts."""
+        return [
+            {
+                "warning_id": w.warning_id, "furnace_run_id": w.furnace_run_id,
+                "batch_digest": w.batch_digest, "policy_version": w.policy_version,
+                "revision": w.revision, "basket_id": w.basket_id,
+                "warning_type": w.warning_type, "severity": w.severity,
+                "detail": w.detail, "created_at_ms": w.created_at_ms,
+            }
+            for w in self._ledger.list_basket_warnings(limit=limit)
+        ]
 
     def run_demo_diagnostic(self) -> dict[str, Any]:
         """Execute end-to-end HIP demo and five-way parity verification."""

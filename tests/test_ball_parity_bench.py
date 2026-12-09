@@ -47,6 +47,16 @@ class TestBallParityBench(unittest.TestCase):
         self.assertGreater(bench.peak_memory_kb, 0.0)
         self.assertLess(bench.peak_memory_kb, 8192.0)
 
+    def test_thousand_ball_bench_holds_latency_and_memory_limits(self) -> None:
+        bench = self.verifier.run_linear_bench(items=1000, batch_size=50)
+        self.assertEqual(bench.items, 1000)
+        # Current network ceiling: peak memory under 8 MiB, whole batch under one second.
+        self.assertLess(bench.peak_memory_kb, 8192.0)
+        self.assertLess(bench.elapsed_ms, 1000.0)
+        self.assertGreater(bench.throughput_items_per_sec, 0.0)
+        # Balanced binary tree depth stays logarithmic for a thousand-ball batch.
+        self.assertLessEqual(bench.tree_depth, 12)
+
     def test_fault_replay_passes_all_scenarios(self) -> None:
         replay = self.verifier.run_fault_replay()
         self.assertGreaterEqual(replay.scenarios_run, 4)

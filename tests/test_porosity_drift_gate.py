@@ -121,6 +121,26 @@ class TestPorosityDriftGate(unittest.TestCase):
         self.assertFalse(verdict.accepted)
         self.assertFalse(verdict.frozen_by_version_guard)
 
+    def test_stuck_probe_basket_isolated_with_zero_weight(self) -> None:
+        samples = [
+            _scaled("A1", "BASKET-1", 99.51),
+            _scaled("B1", "BASKET-2", 99.50),
+            _scaled("C1", "BASKET-3", 99.52),
+            _scaled("S1", "BASKET-STUCK", 99.53),
+            _scaled("S2", "BASKET-STUCK", 99.51),
+        ]
+        verdict = self.arbiter.evaluate_gate(
+            "dig-stuck", samples, self.state, _step_report(), self.policy,
+            stuck_probe_baskets=frozenset({"BASKET-STUCK"}),
+        )
+        self.assertIn("BASKET-STUCK", verdict.quarantined_baskets)
+        stuck_score = next(s for s in verdict.basket_scores if s.basket_id == "BASKET-STUCK")
+        self.assertEqual(stuck_score.disposition, "STUCK_PROBE_ISOLATED")
+        self.assertEqual(stuck_score.assigned_weight, 0.0)
+        # Healthy baskets keep their normal accepted disposition.
+        healthy = {s.basket_id: s.disposition for s in verdict.basket_scores if s.basket_id != "BASKET-STUCK"}
+        self.assertTrue(all(d == "ACCEPTED" for d in healthy.values()))
+
 
 if __name__ == "__main__":
     unittest.main()

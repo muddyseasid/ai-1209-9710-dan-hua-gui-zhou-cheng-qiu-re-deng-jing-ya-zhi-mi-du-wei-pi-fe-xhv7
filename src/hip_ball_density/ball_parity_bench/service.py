@@ -16,7 +16,9 @@ from hip_ball_density.hip_checkpoint_wal.contracts import (
     SinterPolicyVersion,
     StaleRevisionError,
 )
+from hip_ball_density.basket_patch_merge import BasketPatchPlanner, PatchMergeConfig
 from hip_ball_density.hip_checkpoint_wal.service import HipWalLedger
+from hip_ball_density.porosity_drift_gate.service import PorosityDriftArbiter
 from hip_ball_density.powder_mask_scale.service import PowderMaskScaler
 from hip_ball_density.sinter_batch_feed.contracts import SinterTelemetryRecord, WindowSpec
 from hip_ball_density.sinter_batch_feed.service import HipFeedIngestor
@@ -219,4 +221,147 @@ class BallParityVerifier:
         finally:
             ledger.close()
 
+        cases.extend(self._replay_patch_merge_cases(policy, state, base_ts))
+
         return FaultReplayReport(len(cases), all(c.passed for c in cases), tuple(cases))
+
+    def _replay_patch_merge_cases(
+        self,
+        policy: SinterPolicyVersion,
+        state: DensifyModelState,
+        base_ts: int,
+    ) -> list[FaultReplayCase]:
+        """Replay edge-basket borrowing, stuck-probe isolation, and no-double-count faults."""
+        planner = BasketPatchPlanner()
+        arbiter = PorosityDriftArbiter()
+        config = PatchMergeConfig(
+            min_edge_sample_count=6, max_borrow_ratio=0.5,
+            stuck_probe_min_samples=2, furnace_run_id="HIP-FAULT-RUN",
+        )
+        window = WindowSpec(base_ts, base_ts + 20_000, 2_000, 16, True)
+
+        def healthy(prefix: str, basket: str, count: int, density: float) -> list:
+            return [
+                SinterTelemetryRecord(
+                    sample_id=f"{prefix}-{i:02d}", furnace_run_id="HIP-FAULT-RUN", basket_id=basket,
+                    soak_ts_ms=base_ts + i * 10, pressure_mpa=165.0 + 0.3 * i, temp_c=1805.0 + 0.4 * i,
+                    green_density_pct=61.5 + 0.05 * i, n2_dwell_min=180.0 + 0.2 * i,
+                    target_density_pct=density + 0.002 * (i - count / 2),
+                )
+                for i in range(count)
+            ]
+
+        lot = (
+            healthy("TOP", "BASKET-TOP", 10, 99.60)
+            + healthy("MID", "BASKET-MID", 10, 99.58)
+            + healthy("CORE", "BASKET-CORE", 10, 99.57)
+            + healthy("EDGE", "BASKET-EDGE", 4, 99.52)
+        )
+        diag = self._feed.ingest_and_slice(lot, window)
+        accepted = [r for sl in diag.slices for r in sl.records]
+        stats = self._scaler.fit_stats(accepted, policy)
+        samples, contribs = [], []
+        for sl in diag.slices:
+            scaled = self._scaler.transform_slice(sl, stats, policy)
+            samples.extend(scaled.samples)
+            contribs.extend(self._step_ctrl.compute_sample_contributions(scaled, state, policy))
+        reduced = self._reducer.reduce_contributions(contribs, policy)
+        next_state, step_rep = self._step_ctrl.apply_reduced_step(reduced, state, policy)
+        stuck = planner.detect_stuck_probe_baskets(accepted, config)
+        verdict = arbiter.evaluate_gate(
+            "dig-fault", samples, next_state, step_rep, policy, stuck_probe_baskets=stuck
+        )
+        plan = planner.plan_merge(accepted, samples, verdict, config)
+        edge_decision = next(d for d in plan.decisions if d.edge_basket_id == "BASKET-EDGE")
+        borrow_ok = edge_decision.decision == "PATCHED" and edge_decision.borrowed_count == 2
+        cases = [
+            FaultReplayCase(
+                "patch_merge_sparse_edge_borrows_healthy_neighbors",
+                borrow_ok,
+                f"decision={edge_decision.decision}, borrowed={edge_decision.borrowed_count}",
+            )
+        ]
+
+        # Borrowed samples must not add or duplicate gradient leaves.
+        borrowed = plan.borrowed_sample_id_set()
+        leaf_ids = [leaf.sample_id for leaf in reduced.sorted_leaves]
+        no_double_count = (
+            len(leaf_ids) == len(set(leaf_ids))
+            and reduced.merged_leaf_count == len(lot)
+            and all(leaf_ids.count(sid) == 1 for sid in borrowed)
+        )
+        cases.append(
+            FaultReplayCase(
+                "patch_merge_borrowed_samples_not_double_counted",
+                no_double_count,
+                f"leaves={reduced.merged_leaf_count}, borrowed={len(borrowed)}",
+            )
+        )
+
+        # Stuck-probe basket: frozen raw channels, isolated, never a donor.
+        stuck_lot = (
+            healthy("OK1", "BASKET-OK1", 10, 99.55)
+            + healthy("MID", "BASKET-MID", 10, 99.54)
+            + healthy("CORE", "BASKET-CORE", 10, 99.56)
+            + [
+                SinterTelemetryRecord(
+                    sample_id=f"STUCK-{i:02d}", furnace_run_id="HIP-FAULT-RUN", basket_id="BASKET-STUCK",
+                    soak_ts_ms=base_ts + i * 10, pressure_mpa=160.0, temp_c=1800.0,
+                    green_density_pct=60.0, n2_dwell_min=175.0, target_density_pct=99.53,
+                )
+                for i in range(4)
+            ]
+            + healthy("EDGE", "BASKET-EDGE", 3, 99.52)
+        )
+        s_diag = self._feed.ingest_and_slice(stuck_lot, window)
+        s_accepted = [r for sl in s_diag.slices for r in sl.records]
+        s_stats = self._scaler.fit_stats(s_accepted, policy)
+        s_samples, s_contribs = [], []
+        for sl in s_diag.slices:
+            scaled = self._scaler.transform_slice(sl, s_stats, policy)
+            s_samples.extend(scaled.samples)
+            s_contribs.extend(self._step_ctrl.compute_sample_contributions(scaled, state, policy))
+        s_reduced = self._reducer.reduce_contributions(s_contribs, policy)
+        s_state, s_rep = self._step_ctrl.apply_reduced_step(s_reduced, state, policy)
+        s_stuck = planner.detect_stuck_probe_baskets(s_accepted, config)
+        s_verdict = arbiter.evaluate_gate(
+            "dig-stuck", s_samples, s_state, s_rep, policy, stuck_probe_baskets=s_stuck
+        )
+        s_plan = planner.plan_merge(s_accepted, s_samples, s_verdict, config)
+        stuck_isolated = (
+            "BASKET-STUCK" in s_plan.stuck_probe_baskets
+            and "BASKET-STUCK" not in s_plan.eligible_donor_baskets
+            and "BASKET-STUCK" in s_verdict.quarantined_baskets
+        )
+        cases.append(
+            FaultReplayCase(
+                "patch_merge_stuck_probe_basket_isolated",
+                stuck_isolated,
+                f"stuck={sorted(s_plan.stuck_probe_baskets)}",
+            )
+        )
+
+        # Determinism: shuffled input yields the same borrowed sample set and merged mean.
+        shuffled = list(lot)
+        random.Random(2026).shuffle(shuffled)
+        shuf_diag = self._feed.ingest_and_slice(shuffled, window)
+        shuf_accepted = [r for sl in shuf_diag.slices for r in sl.records]
+        shuf_stats = self._scaler.fit_stats(shuf_accepted, policy)
+        shuf_samples = [
+            s for sl in shuf_diag.slices
+            for s in self._scaler.transform_slice(sl, shuf_stats, policy).samples
+        ]
+        plan_shuf = planner.plan_merge(shuf_accepted, shuf_samples, verdict, config)
+        deterministic = (
+            [d.borrowed_sample_ids for d in plan.decisions]
+            == [d.borrowed_sample_ids for d in plan_shuf.decisions]
+            and plan.merged_mean_density == plan_shuf.merged_mean_density
+        )
+        cases.append(
+            FaultReplayCase(
+                "patch_merge_plan_order_invariant",
+                deterministic,
+                f"edge_baskets={plan.edge_baskets}",
+            )
+        )
+        return cases

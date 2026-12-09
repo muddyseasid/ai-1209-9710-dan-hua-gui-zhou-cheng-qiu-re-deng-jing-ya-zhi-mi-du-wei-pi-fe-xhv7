@@ -33,6 +33,7 @@ class PorosityDriftArbiter:
         scaled_samples: Iterable[ScaledBallSample],
         model_state: DensifyModelState,
         policy: SinterPolicyVersion,
+        stuck_probe_baskets: frozenset[str] = frozenset(),
     ) -> tuple[BasketTelemetryScore, ...]:
         """Compute robust MAD-based z-scores per vessel basket."""
         grouped: dict[str, list[float]] = {}
@@ -52,7 +53,10 @@ class PorosityDriftArbiter:
             max_err = max(errs)
             basket_means.append((basket_id, len(errs), mean_err, max_err))
 
-        sorted_means = sorted(item[2] for item in basket_means)
+        # Probe-stuck baskets are isolated on sensor grounds and excluded from robust
+        # statistics so their residuals cannot shift the MAD baseline for healthy baskets.
+        scorable = [item for item in basket_means if item[0] not in stuck_probe_baskets]
+        sorted_means = sorted(item[2] for item in scorable)
         med = _median(sorted_means)
         abs_devs = sorted(abs(val - med) for val in sorted_means)
         mad = _median(abs_devs)
@@ -60,6 +64,19 @@ class PorosityDriftArbiter:
 
         scores: list[BasketTelemetryScore] = []
         for basket_id, cnt, mean_err, max_err in basket_means:
+            if basket_id in stuck_probe_baskets:
+                scores.append(
+                    BasketTelemetryScore(
+                        basket_id=basket_id,
+                        sample_count=cnt,
+                        mean_abs_residual=mean_err,
+                        max_abs_residual=max_err,
+                        z_score=0.0,
+                        assigned_weight=0.0,
+                        disposition="STUCK_PROBE_ISOLATED",
+                    )
+                )
+                continue
             z_val = (mean_err - med) / robust_scale
             if z_val > policy.quarantine_z_limit or mean_err > policy.porosity_drift_limit * 4.0:
                 disposition = "QUARANTINED_OUTLIER"
@@ -91,6 +108,7 @@ class PorosityDriftArbiter:
         step_report: StepUpdateReport,
         active_policy: SinterPolicyVersion,
         parity_delta: float = 0.0,
+        stuck_probe_baskets: frozenset[str] = frozenset(),
     ) -> GateVerdict:
         """Evaluate version consistency, parity delta, and basket porosity drift."""
         if (
@@ -126,8 +144,14 @@ class PorosityDriftArbiter:
                 frozen_by_version_guard=False,
             )
 
-        scores = self.score_baskets(scaled_samples, model_state, active_policy)
-        quarantined = tuple(s.basket_id for s in scores if s.disposition == "QUARANTINED_OUTLIER")
+        scores = self.score_baskets(
+            scaled_samples, model_state, active_policy, stuck_probe_baskets=stuck_probe_baskets
+        )
+        quarantined = tuple(
+            s.basket_id
+            for s in scores
+            if s.disposition in ("QUARANTINED_OUTLIER", "STUCK_PROBE_ISOLATED")
+        )
         downweighted = tuple(s.basket_id for s in scores if s.disposition == "DOWNWEIGHTED_LONG_TAIL")
 
         retained = [s for s in scores if s.assigned_weight > 0.0]
